@@ -2,8 +2,59 @@ from typing import Optional, Annotated, Any, Self
 from pydantic import BaseModel, Field, model_validator, AliasChoices
 from . instance_models import Instance, CostComponents
 import math
-import bisect
 import click
+import contextlib
+import io
+
+
+DEFAULT_ABSOLUTE_TOLERANCE = 1e-12
+
+
+def _check_tolerance(tolerance: float) -> None:
+    if tolerance < 0 or not math.isfinite(tolerance):
+        raise ValueError("absolute_tolerance must be a finite non-negative number")
+
+
+def _at_least(actual: int | float, expected: int | float, tolerance: float) -> bool:
+    return actual >= expected - tolerance
+
+
+def _at_most(actual: int | float, expected: int | float, tolerance: float) -> bool:
+    return actual <= expected + tolerance
+
+
+def _close(actual: int | float, expected: int | float, tolerance: float) -> bool:
+    return abs(actual - expected) <= tolerance
+
+
+def _positive_excess(
+    actual: int | float,
+    expected: int | float,
+    tolerance: float,
+) -> int | float:
+    return 0 if _at_most(actual, expected, tolerance) else actual - expected
+
+
+def _selected_time_window(
+    patient: Any,
+    start_service_time: int | float,
+    tolerance: float = DEFAULT_ABSOLUTE_TOLERANCE,
+) -> tuple[int, Any] | None:
+    if not patient.time_windows:
+        return None
+
+    candidates = [
+        (time_window.start, index, time_window)
+        for index, time_window in enumerate(patient.time_windows)
+        if _at_least(start_service_time, time_window.start, tolerance)
+    ]
+    if not candidates:
+        raise AssertionError(
+            f"Patient {patient.id} is served ({start_service_time}) before the first "
+            "time window starts"
+        )
+    _, index, time_window = max(candidates)
+    return index, time_window
 
 class PatientVisit(BaseModel):
     """
@@ -26,7 +77,14 @@ class PatientVisit(BaseModel):
     service: str
     arrival_at_patient: Optional[int | float] = None
 
-    #TODO: add warning for older service names (i.e., arrival/departure)
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_legacy_hhc_names(cls, values: Any) -> Any:
+        if "patient_id" in values and "patient" not in values:
+            values["patient"] = values["patient_id"]
+        if "service_id" in values and "service" not in values:
+            values["service"] = values["service_id"]
+        return values
 
     @model_validator(mode='after')
     def _check_validity(self) -> Self:
@@ -135,25 +193,10 @@ class Solution(BaseModel):
         compute_costs(instance: Instance) -> float:
             Computes and returns the costs associated with the solution.
     """
-    instance: Optional[Annotated[str, Field(min_length=1)]] = None
+    instance: Annotated[Optional[str], Field(min_length=1)] = None
     routes: list[CaregiverRoute]
-    cost_components: Optional[SolutionCostComponents] = None
+    cost_components: SolutionCostComponents = Field(default_factory=SolutionCostComponents)
     _normalized: Annotated[bool, Field(exclude=True, repr=False)] = False
-
-    @model_validator(mode="before")
-    @classmethod
-    def validate_sd(cls, values : Any) -> Any:
-        print(values["cost_components"])
-        for i, route in enumerate(values["routes"]):
-            if "locations" not in route.keys():
-                continue
-            locations = route["locations"]
-            ordered = sorted(locations, key=lambda x: x.get("arrival_time", x.get("start_time", x.get("start_service_time"))))
-            values["routes"][i]["locations"] = ordered
-            # print(i,r["locations"])
-
-        #route["locations"] = sorted(route["locations"], key=lambda x: x["arrival_time"])
-        return values    
 
     @model_validator(mode='after')
     def _normalize_solution(self) -> 'Solution':
@@ -166,7 +209,23 @@ class Solution(BaseModel):
 
         return self
     
-    def check_validity(self, instance : Instance):
+    def check_validity(
+        self,
+        instance: Instance,
+        *,
+        absolute_tolerance: float = DEFAULT_ABSOLUTE_TOLERANCE,
+    ):
+        _check_tolerance(absolute_tolerance)
+        normalized = self.model_copy(deep=True)
+        normalized._check_validity_mutating(instance, absolute_tolerance)
+
+    def _check_validity_mutating(
+        self,
+        instance: Instance,
+        absolute_tolerance: float = DEFAULT_ABSOLUTE_TOLERANCE,
+    ):
+        components = instance.metadata.cost_components or CostComponents()
+
         def is_component_hard(component, none_as_hard=True) -> bool:
             if none_as_hard:
                 return component is None or component == "HARD"
@@ -174,7 +233,7 @@ class Solution(BaseModel):
                 return component == "HARD"
             
         
-        flag_lunch_break = True if instance.metadata.cost_components.missed_lunch_break is not None else False
+        flag_lunch_break = is_component_hard(components.missed_lunch_break)
         cg_doing_lunch_break = set()
         cg_doing_lunch_break_spec = dict()
     
@@ -184,8 +243,7 @@ class Solution(BaseModel):
         # check that the visited patients exist
         for p in visited_patients:
             if p not in instance._patients.keys():
-                click.secho(f"Patient {p} does not refer to the instance at hand.", fg="red")
-                assert p in instance._patients.keys(), f"Patient {p} does not refer to the instance at hand."
+                raise AssertionError(f"Patient {p} does not refer to the instance at hand")
 
         non_optional_patients = set()
         for p in instance.patients:
@@ -193,8 +251,7 @@ class Solution(BaseModel):
                 non_optional_patients.add(p.id)
         for p in non_optional_patients:
             if p not in visited_patients:
-            # assert p in visited_patients, f"Patient {p} is not visited"
-                click.secho(f"Patient {p} is not optional, but not scheduled", fg="red")
+                raise AssertionError(f"Patient {p} is not optional, but not scheduled")
 
         # check that all services required by each patient are provided -- note you should consider only those patients that are served
         # note that you do not need to check further whether this is an optional patient, as you should have checked this before
@@ -212,7 +269,7 @@ class Solution(BaseModel):
             c = instance._caregivers[r.caregiver_id]
             if r._full_route:
                 continue
-            if r.locations is None:
+            if not r._visits:
                 click.secho(f"Route of caregiver {r.caregiver_id} is empty", fg="yellow")
                 continue
             if len(r.locations) == 1 and r.locations[0].service=="lunch_break":
@@ -231,6 +288,17 @@ class Solution(BaseModel):
             travel_time = instance.distances[depot_departure.distance_matrix_index][first_service_index]
             # compute the latest time the caregiver can depart to arrive at first patient
             depot_departure_time = r.locations[0].start_service_time - travel_time
+            if depot_departure_time < 0:
+                assert _at_least(
+                    r.locations[0].start_service_time,
+                    travel_time,
+                    absolute_tolerance,
+                ), (
+                    f"Route of caregiver {r.caregiver_id} starts before the depot "
+                    f"travel is feasible ({r.locations[0].start_service_time} vs. "
+                    f"{travel_time})"
+                )
+                depot_departure_time = 0
             if instance.metadata.origin not in ["bazirha","bazirha-caie"]:#, "generated"]:                        
                 r.locations.insert(0, DepotDeparture(departing_time=depot_departure_time, depot=depot_departure.id))
             else:
@@ -252,16 +320,16 @@ class Solution(BaseModel):
         # check that the times are consistent with the distances and normalize the arrival times
         # TODO: this does not account for the multi-modal
         for num_route,r in enumerate(self.routes):
-            if r.locations is None:
-                continue # Don't throw anything as you should have already checked this
+            if not r._visits:
+                continue
             for i in range(len(r._visits) - 1):
                 start_index = instance._patients[r._visits[i].patient].distance_matrix_index
                 end_index = instance._patients[r._visits[i + 1].patient].distance_matrix_index
                 travel_time = instance.distances[start_index][end_index]
-                assert r._visits[i + 1].start_service_time >= r._visits[i].end_service_time + travel_time, f"Route of caregiver {r.caregiver_id} is not consistent with the distances ({r.locations[i].end_service_time} + {travel_time} vs {r.locations[i + 1].start_service_time})"
+                assert _at_least(r._visits[i + 1].start_service_time, r._visits[i].end_service_time + travel_time, absolute_tolerance), f"Route of caregiver {r.caregiver_id} is not consistent with the distances ({r.locations[i].end_service_time} + {travel_time} vs {r.locations[i + 1].start_service_time})"
                 if not r._visits[i + 1].arrival_at_patient or r._visits[i + 1].arrival_at_patient  is None:
                     r._visits[i + 1].arrival_at_patient = r._visits[i].end_service_time + travel_time
-                assert r._visits[i + 1].start_service_time >= r._visits[i + 1].arrival_at_patient, f"Route of caregiver {r.caregiver_id} is not consistent with the arrival at patient"                
+                assert _at_least(r._visits[i + 1].start_service_time, r._visits[i + 1].arrival_at_patient, absolute_tolerance), f"Route of caregiver {r.caregiver_id} is not consistent with the arrival at patient"
             # check the first location (i.e., depot)
             start_index = instance._terminal_points[r.locations[0].depot].distance_matrix_index
             end_index = None
@@ -270,10 +338,10 @@ class Solution(BaseModel):
             else: 
                 end_index = instance._patients[r.locations[1].patient].distance_matrix_index
             travel_time = instance.distances[start_index][end_index]
-            assert r.locations[1].start_service_time >= r.locations[0].departing_time + travel_time, f"Route of caregiver {r.caregiver_id} is not consistent with the distances from the depot ({r.locations[0].departing_time} + {travel_time} vs {r.locations[1].start_service_time})"
+            assert _at_least(r.locations[1].start_service_time, r.locations[0].departing_time + travel_time, absolute_tolerance), f"Route of caregiver {r.caregiver_id} is not consistent with the distances from the depot ({r.locations[0].departing_time} + {travel_time} vs {r.locations[1].start_service_time})"
             if not r.locations[1].arrival_at_patient or r.locations[1].arrival_at_patient is None:
                 r.locations[1].arrival_at_patient = r.locations[0].departing_time + travel_time
-            assert r.locations[1].start_service_time >= r.locations[1].arrival_at_patient, f"Route of caregiver {r.caregiver_id} is not consistent with the arrival at patient"
+            assert _at_least(r.locations[1].start_service_time, r.locations[1].arrival_at_patient, absolute_tolerance), f"Route of caregiver {r.caregiver_id} is not consistent with the arrival at patient"
             # check the last location (i.e., depot)
             start_index = None
             if r.locations[-2].service == "lunch_break" and r.locations[-2].patient not in visited_patients:
@@ -282,7 +350,7 @@ class Solution(BaseModel):
                 start_index = instance._patients[r.locations[-2].patient].distance_matrix_index
             end_index = instance._terminal_points[r.locations[-1].depot].distance_matrix_index
             travel_time = instance.distances[start_index][end_index]
-            assert r.locations[-1].arrival_time >= r.locations[-2].end_service_time + travel_time, f"Route of caregiver {r.caregiver_id} is not consistent with the distances to the depot ({r.locations[-2].end_service_time} + {travel_time} vs {r.locations[-1].arrival_time})"
+            assert _at_least(r.locations[-1].arrival_time, r.locations[-2].end_service_time + travel_time, absolute_tolerance), f"Route of caregiver {r.caregiver_id} is not consistent with the distances to the depot ({r.locations[-2].end_service_time} + {travel_time} vs {r.locations[-1].arrival_time})"
             # check that the times are consistent with the service duration
             for num_visits,l in enumerate(r._visits):
                 if l.service == "lunch_break":
@@ -290,34 +358,35 @@ class Solution(BaseModel):
                     if flag_lunch_break:
                         if instance.metadata.time_window_met == "at_service_start":
                         # assert l.start_service_time <= p.time_windows[idx].end, f"Patient {p_id} is late by {l.start_service_time - p.time_windows[idx].end}"
-                            if l.start_service_time > instance.lunch_breaks.end:
-                                click.secho(f"Caregiver {r.caregiver_id} is late for lunch.",fg="red")
-                                lunch_ok = False
+                            if not _at_most(l.start_service_time, instance.lunch_breaks.end, absolute_tolerance):
+                                raise AssertionError(
+                                    f"Caregiver {r.caregiver_id} is late for lunch"
+                                )
                         else:
                             # assert l.end_service_time <= p.time_windows[idx].end, f"Patient {p_id} is late by {l.end_service_time - p.time_windows[idx].end}"
-                            if l.end_service_time  > instance.lunch_breaks.end:
-                                click.secho(f"Caregiver {r.caregiver_id} is late for lunch.",fg="red")
-                                lunch_ok = False
-                        if l.start_service_time < instance.lunch_breaks.start:
-                            click.secho(f"Caregiver {r.caregiver_id} is starting the lunch break before the lunch break official start ({l.start_service_time} vs. {instance.lunch_breaks.start})", fg="red")
-                            lunch_ok = False
-                        if l.end_service_time - l.start_service_time < instance.lunch_breaks.min_duration:
-                            click.secho(f"Caregiver {r.caregiver_id} is having a short break", fg="red")
-                            lunch_ok = False
-                            # check the actual lunch break
-                        if lunch_ok:
-                            cg_doing_lunch_break.add(r.caregiver_id)
-                        else:
-                            click.secho(f"Lunch for caregiver {r.caregiver_id} is not compliant", fg="red")
+                            if not _at_most(l.end_service_time, instance.lunch_breaks.end, absolute_tolerance):
+                                raise AssertionError(
+                                    f"Caregiver {r.caregiver_id} is late for lunch"
+                                )
+                        if not _at_least(l.start_service_time, instance.lunch_breaks.start, absolute_tolerance):
+                            raise AssertionError(
+                                f"Caregiver {r.caregiver_id} starts lunch before "
+                                f"{instance.lunch_breaks.start}"
+                            )
+                        if not _at_least(l.end_service_time - l.start_service_time, instance.lunch_breaks.min_duration, absolute_tolerance):
+                            raise AssertionError(
+                                f"Caregiver {r.caregiver_id} has a short lunch break"
+                            )
+                        cg_doing_lunch_break.add(r.caregiver_id)
                         cg_doing_lunch_break_spec[r.caregiver_id] = {"start": l.start_service_time, "end": l.end_service_time, "duration": l.end_service_time-l.start_service_time}
                 else:
                     s = next(s for s in instance._patients[l.patient].required_services if s.service == l.service)
                     #if l.end_service_time - l.start_service_time > s._actual_duration:
                     #    print("inconsistnecy", l.arrival_at_patient, l.start_service_time, l.end_service_time - l.start_service_time, s.duration)
-                    assert l.end_service_time - l.start_service_time >= s._actual_duration, f"Route of caregiver {r.caregiver_id} at {l} is not consistent with the service durations"
+                    assert _at_least(l.end_service_time - l.start_service_time, s._actual_duration, absolute_tolerance), f"Route of caregiver {r.caregiver_id} at {l} is not consistent with the service durations"
             # check that the times are consistent with the working shift
             c = instance._caregivers[r.caregiver_id]
-            assert c.working_shift is None or r.locations[0].departing_time >= c.working_shift.start, f"Route of caregiver {r.caregiver_id} is not consistent with his/her working shift (start shift: {c.working_shift.start}, departing_time: {r.locations[0].departing_time})"
+            assert c.working_shift is None or _at_least(r.locations[0].departing_time, c.working_shift.start, absolute_tolerance), f"Route of caregiver {r.caregiver_id} is not consistent with his/her working shift (start shift: {c.working_shift.start}, departing_time: {r.locations[0].departing_time})"
         
         # check that for patients requiring sequential and simultaneous services, the services are provided correctly
         # i.e., you need to exclude those cases where you have indipendent services 
@@ -328,39 +397,64 @@ class Solution(BaseModel):
                 caregivers = {l.service: l for r in self.routes for l in r._visits if l.patient == p.id and l.service != "lunch_break"}
                 assert len(caregivers) == 2, f"Patient {p.id} requires double service but they are provided by the same caregiver"
                 if p.synchronization.type == 'simultaneous':
-                    assert caregivers[p.required_services[0].service].start_service_time == caregivers[p.required_services[0].service].start_service_time, f"Patient {p.id} requires simultaneous service but they are not provided simultaneously {caregivers[p.required_services[0].service].start_service_time} vs {caregivers[p.required_services[1].service].start_service_time}"
+                    assert _close(caregivers[p.required_services[0].service].start_service_time, caregivers[p.required_services[1].service].start_service_time, absolute_tolerance), f"Patient {p.id} requires simultaneous service but they are not provided simultaneously {caregivers[p.required_services[0].service].start_service_time} vs {caregivers[p.required_services[1].service].start_service_time}"
+                elif p.synchronization.type == "no_overlap":
+                    first, second = sorted(
+                        caregivers.values(), key=lambda visit: visit.start_service_time
+                    )
+                    gap = second.start_service_time - first.end_service_time
+                    assert _at_least(gap, p.synchronization.distance.min, absolute_tolerance) and _at_most(gap, p.synchronization.distance.max, absolute_tolerance), (
+                        f"Patient {p.id} requires non-overlapping services with a gap "
+                        f"between {p.synchronization.distance.min} and "
+                        f"{p.synchronization.distance.max}, found {gap}"
+                    )
                 else:
-                    assert caregivers[p.required_services[0].service].start_service_time + p.synchronization.distance.min <= caregivers[p.required_services[1].service].start_service_time, f"Patient {p.id} requires sequential service ({p.required_services[0].service}, {p.required_services[1].service}) but the order is not respected (second service starting too early {caregivers[p.required_services[0].service].start_service_time} vs {caregivers[p.required_services[1].service].start_service_time} while min distance should be {p.synchronization.distance.min})"
-                    assert caregivers[p.required_services[0].service].start_service_time + p.synchronization.distance.max >= caregivers[p.required_services[1].service].start_service_time, f"Patient {p.id} requires sequential service ({p.required_services[0].service}, {p.required_services[1].service}) but the order is not respected (second service starting too late {caregivers[p.required_services[0].service].start_service_time} vs {caregivers[p.required_services[1].service].start_service_time} while max distance should be {p.synchronization.distance.max})"
-       
-        # check that a patient is served after his/her time window starts
+                    assert _at_least(caregivers[p.required_services[1].service].start_service_time, caregivers[p.required_services[0].service].start_service_time + p.synchronization.distance.min, absolute_tolerance), f"Patient {p.id} requires sequential service ({p.required_services[0].service}, {p.required_services[1].service}) but the order is not respected (second service starting too early {caregivers[p.required_services[0].service].start_service_time} vs {caregivers[p.required_services[1].service].start_service_time} while min distance should be {p.synchronization.distance.min})"
+                    assert _at_most(caregivers[p.required_services[1].service].start_service_time, caregivers[p.required_services[0].service].start_service_time + p.synchronization.distance.max, absolute_tolerance), f"Patient {p.id} requires sequential service ({p.required_services[0].service}, {p.required_services[1].service}) but the order is not respected (second service starting too late {caregivers[p.required_services[0].service].start_service_time} vs {caregivers[p.required_services[1].service].start_service_time} while max distance should be {p.synchronization.distance.max})"
+
+        selected_windows: dict[str, set[int]] = {}
         for p in instance.patients:
             for r in self.routes:
                 for l in r._visits:
                     if l.patient == p.id and l.service!= "lunch_break":
-                        assert int(l.start_service_time) >= int(p.time_windows[0].start), f"Patient {p.id} is served ({l.start_service_time}) before the first time window starts {p.time_windows[0].start}"
+                        selected = _selected_time_window(
+                            p, l.start_service_time, absolute_tolerance
+                        )
+                        if selected is not None:
+                            selected_windows.setdefault(p.id, set()).add(selected[0])
+
+        for patient_id, window_indexes in selected_windows.items():
+            assert len(window_indexes) == 1, (
+                f"Patient {patient_id} services must use the same time window"
+            )
 
         # check that all caregivers provide services for which they are qualified
         # this is an hard constraint just in some type of instances, i.e., those where there is not the qualification cost component
-        if is_component_hard(instance.metadata.cost_components.qualification):
+        if is_component_hard(components.qualification):
             for r in self.routes:
                 for l in r._visits:
                     c = instance._caregivers[r.caregiver_id]                    
                     if l.service not in c.abilities and l.service!="lunch_break":
-                        click.secho(f"Caregiver {c.id} is providing a service {l.service} for which he/she is not qualified", fg="red")
+                        raise AssertionError(
+                            f"Caregiver {c.id} is not qualified to provide service {l.service}"
+                        )
         
         # check the lunch break if you have this flag
-        if is_component_hard(instance.metadata.cost_components.missed_lunch_break):
+        if is_component_hard(components.missed_lunch_break):
             for cg in instance.caregivers:
                 if cg.lunch_break:
                     if cg.id not in cg_doing_lunch_break:
-                        click.secho(f"Caregiver {cg.id} should have a lunch break, but is not having lunch break", fg="red")
+                        raise AssertionError(
+                            f"Caregiver {cg.id} should have a lunch break"
+                        )
                 else:
                     if cg.id in cg_doing_lunch_break:
-                        click.secho(f"Caregiver {cg.id} should not have a lunch break, but is having lunch break", fg="red")
+                        raise AssertionError(
+                            f"Caregiver {cg.id} should not have a lunch break"
+                        )
         
         # check that preferences are respected 
-        if is_component_hard(instance.metadata.cost_components.caregiver_preferences):
+        if is_component_hard(components.caregiver_preferences):
             # for every done service
             for r in self.routes:
                 for l in r._visits:
@@ -369,10 +463,13 @@ class Solution(BaseModel):
                     # if the patient accounts for the concept of preferred_caregiver
                     if instance._patients[l.patient].preferred_caregivers is not None:
                         if r.caregiver_id not in instance._patients[l.patient].preferred_caregivers:
-                            click.secho(f"Patient {l.patient} is served by a caregiver ({r.caregiver_id}) that is not among their favourites", fg="red")
+                            raise AssertionError(
+                                f"Patient {l.patient} is served by caregiver "
+                                f"{r.caregiver_id}, which is not preferred"
+                            )
         
         # check incompatible caregivers
-        if is_component_hard(instance.metadata.cost_components.incompabilities):
+        if is_component_hard(components.incompabilities):
             # for every done service
             for r in self.routes:
                 for l in r._visits:
@@ -381,44 +478,105 @@ class Solution(BaseModel):
                     # if the patient accounts for the concept of preferred_caregiver
                     if instance._patients[l.patient].incompatible_caregivers is not None:
                         if r.caregiver_id in instance._patients[l.patient].incompatible_caregivers:
-                            click.secho(f"Patient {l.patient} is served by a caregiver ({r.caregiver_id}) that is among their incompatible caregivers", fg="red")
+                            raise AssertionError(
+                                f"Patient {l.patient} is served by incompatible "
+                                f"caregiver {r.caregiver_id}"
+                            )
         
         # this should be already checked but for a comprehensive evaluation
         # optional_patients
-        if is_component_hard(instance.metadata.cost_components.optional_patients):
+        if is_component_hard(components.optional_patients):
             if len(visited_patients) != len(instance._patients):
-                click.secho(f"The number of visited patients ({len(visited_patients)}) and the one of total patients ({len(instance._patients)}) should be equal", fg="red")
+                raise AssertionError(
+                    f"Only {len(visited_patients)} of {len(instance._patients)} "
+                    "patients were visited"
+                )
         
         # check working times of the caregiver
-        if is_component_hard(instance.metadata.cost_components.working_time, False):
+        if is_component_hard(components.working_time, False):
             for r in self.routes:
                 c = instance._caregivers[r.caregiver_id]
                 if c.working_shift is not None and r.locations is not None: # one for each non-empty route
-                    if r.locations[-1].arrival_time > c.working_shift.end:
-                        click.secho(f"The shift of caregiver {c.id} is not respected (finishing at {r.locations[-1].arrival_time}, instead of {c.working_shift.end})", fg="red")
+                    if not _at_most(r.locations[-1].arrival_time, c.working_shift.end, absolute_tolerance):
+                        raise AssertionError(
+                            f"Caregiver {c.id} finishes after the working shift: "
+                            f"{r.locations[-1].arrival_time} > {c.working_shift.end}"
+                        )
         
-        if is_component_hard(instance.metadata.cost_components.total_tardiness, False) or is_component_hard(instance.metadata.cost_components.highest_tardiness, False):
+        if is_component_hard(components.total_tardiness, False) or is_component_hard(components.highest_tardiness, False):
             for r in self.routes:
                 for l in r._visits:
                     if l.service == "lunch_break":
                         continue
                     p_id = l.patient
                     p = instance._patients[p_id]
-                    starts = [tw.start for tw in p.time_windows] 
-                    idx = bisect.bisect_right(starts, l.start_service_time) - 1 # this give you the position where you should insert the service_start with respect the time of the starts of the windows. The -1 is so to have the index of the time window
+                    selected = _selected_time_window(
+                        p, l.start_service_time, absolute_tolerance
+                    )
+                    if selected is None:
+                        continue
+                    _, time_window = selected
                     if instance.metadata.time_window_met == "at_service_start":
                         # assert l.start_service_time <= p.time_windows[idx].end, f"Patient {p_id} is late by {l.start_service_time - p.time_windows[idx].end}"
-                        if l.start_service_time > p.time_windows[idx].end:
-                            click.secho(f"Patient {p_id} is late by {l.start_service_time - p.time_windows[idx].end}",fg="red")
+                        if not _at_most(l.start_service_time, time_window.end, absolute_tolerance):
+                            raise AssertionError(
+                                f"Patient {p_id} is late by "
+                                f"{l.start_service_time - time_window.end}"
+                            )
                     else:
                         # assert l.end_service_time <= p.time_windows[idx].end, f"Patient {p_id} is late by {l.end_service_time - p.time_windows[idx].end}"
-                        if l.end_service_time > p.time_windows[idx].end:
-                            click.secho(f"Patient {p_id} is late by {l.end_service_time - p.time_windows[idx].end}",fg="red")
+                        if not _at_most(l.end_service_time, time_window.end, absolute_tolerance):
+                            raise AssertionError(
+                                f"Patient {p_id} is late by "
+                                f"{l.end_service_time - time_window.end}"
+                            )
 
         click.secho("Solution correcly validated", fg="green")
 
 
-    def compute_costs(self, instance : Instance) -> dict:
+    def compute_costs(
+        self,
+        instance: Instance,
+        *,
+        absolute_tolerance: float = DEFAULT_ABSOLUTE_TOLERANCE,
+        structured: bool = False,
+    ) -> dict:
+        _check_tolerance(absolute_tolerance)
+        normalized = self.model_copy(deep=True)
+        normalized._check_validity_mutating(instance, absolute_tolerance)
+        return normalized._compute_costs_normalized(
+            instance, absolute_tolerance, structured
+        )
+
+    def evaluate(
+        self,
+        instance: Instance,
+        *,
+        absolute_tolerance: float = DEFAULT_ABSOLUTE_TOLERANCE,
+    ) -> dict[str, Any]:
+        """Return a machine-readable validation result for service/API callers."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            costs = self.compute_costs(
+                instance,
+                absolute_tolerance=absolute_tolerance,
+                structured=True,
+            )
+        return {
+            "valid": True,
+            "message": "Solution valid",
+            "objective_value": costs["total"],
+            "cost_components": costs["components"],
+            "cost_weights": costs["weights"],
+            "absolute_tolerance": absolute_tolerance,
+        }
+
+    def _compute_costs_normalized(
+        self,
+        instance: Instance,
+        absolute_tolerance: float = DEFAULT_ABSOLUTE_TOLERANCE,
+        structured: bool = False,
+    ) -> dict:
+        components = instance.metadata.cost_components or CostComponents()
         click.secho("About to summurize the solution information", fg="green")
         
         visited_patients = {l.patient for r in self.routes for l in r._visits if l.service != "lunch_break"} 
@@ -460,16 +618,27 @@ class Solution(BaseModel):
                     continue
                 p_id = l.patient
                 p = instance._patients[p_id]
-                starts = [tw.start for tw in p.time_windows] 
-                idx = bisect.bisect_right(starts, l.start_service_time) - 1 # this give you the position where you should insert the service_start with respect the time of the starts of the windows. The -1 is so to have the index of the time window
+                selected = _selected_time_window(
+                    p, l.start_service_time, absolute_tolerance
+                )
+                if selected is None:
+                    tardiness.append(0)
+                    continue
+                _, time_window = selected
                 if instance.metadata.time_window_met == "at_service_start":
-                    tardiness.append(max(0, l.start_service_time - p.time_windows[idx].end))
-                    if l.start_service_time > p.time_windows[idx].end:
-                        click.secho(f"Patient {p.id} visited by {r.caregiver_id} is tardy ({l.start_service_time - p.time_windows[idx].end})", fg="blue")
+                    late = _positive_excess(
+                        l.start_service_time, time_window.end, absolute_tolerance
+                    )
+                    tardiness.append(late)
+                    if late:
+                        click.secho(f"Patient {p.id} visited by {r.caregiver_id} is tardy ({l.start_service_time - time_window.end})", fg="blue")
                 else:
-                    tardiness.append(max(0, l.end_service_time - p.time_windows[idx].end))
-                    if l.end_service_time > p.time_windows[idx].end:
-                        click.secho(f"Patient {p.id} visited by {r.caregiver_id} is tardy ({l.end_service_time - p.time_windows[idx].end})", fg="blue")
+                    late = _positive_excess(
+                        l.end_service_time, time_window.end, absolute_tolerance
+                    )
+                    tardiness.append(late)
+                    if late:
+                        click.secho(f"Patient {p.id} visited by {r.caregiver_id} is tardy ({l.end_service_time - time_window.end})", fg="blue")
 
                         
         # compute waiting times
@@ -483,9 +652,14 @@ class Solution(BaseModel):
                 if l.service == "lunch_break" :
                     click.secho(f"(Not counting as waiting time) Caregiver {r.caregiver_id} is having lunch at patient {l.patient} (arrival: {l.arrival_at_patient}, start: {l.start_service_time}, end: {l.end_service_time})",fg="blue")
                 #     continue
-                if l.arrival_at_patient < l.start_service_time:
+                waiting = _positive_excess(
+                    l.start_service_time,
+                    l.arrival_at_patient,
+                    absolute_tolerance,
+                )
+                if waiting:
                     #print(l.service, l.start_service_time, l.arrival_at_patient)
-                    waiting_time.append(l.start_service_time - l.arrival_at_patient)
+                    waiting_time.append(waiting)
                     click.secho(f"Caregiver {r.caregiver_id} is waiting {l.start_service_time - l.arrival_at_patient} time units at patient {l.patient} (arrival: {l.arrival_at_patient}, start: {l.start_service_time}, end: {l.end_service_time})",fg="blue")
                 else:
                     click.secho(f"(Not counting as waiting time) Caregiver {r.caregiver_id} is at patient {l.patient} (arrival: {l.arrival_at_patient}, start: {l.start_service_time}, end: {l.end_service_time})",fg="blue")
@@ -496,8 +670,13 @@ class Solution(BaseModel):
         for r in self.routes:
             c = instance._caregivers[r.caregiver_id]
             if c.working_shift is not None and r.locations is not None: # one for each non-empty route
-                if r.locations[-1].arrival_time > c.working_shift.end:
-                    extra_time += r.locations[-1].arrival_time - c.working_shift.end
+                extra = _positive_excess(
+                    r.locations[-1].arrival_time,
+                    c.working_shift.end,
+                    absolute_tolerance,
+                )
+                if extra:
+                    extra_time += extra
                     click.secho(f"Caregiver {c.id} is working extra time ({r.locations[-1].arrival_time - c.working_shift.end})", fg="blue")
         
         
@@ -522,13 +701,24 @@ class Solution(BaseModel):
                 if r.locations is None:
                     idle_times[c.id] += (c.working_shift.end - c.working_shift.start)
                 else:
-                    if r.locations[0].departing_time > c.working_shift.start:
-                        idle_times[c.id] += r.locations[0].departing_time - c.working_shift.start
+                    initial_idle = _positive_excess(
+                        r.locations[0].departing_time,
+                        c.working_shift.start,
+                        absolute_tolerance,
+                    )
+                    idle_times[c.id] += initial_idle
                     for i, l in enumerate(r._visits):
-                        if l.arrival_at_patient < l.start_service_time:
-                            idle_times[c.id] += l.start_service_time - l.arrival_at_patient
-                    if r.locations[-1].arrival_time <= c.working_shift.end:
-                        idle_times[c.id] += c.working_shift.end - r.locations[-1].arrival_time
+                        idle_times[c.id] += _positive_excess(
+                            l.start_service_time,
+                            l.arrival_at_patient,
+                            absolute_tolerance,
+                        )
+                    final_idle = _positive_excess(
+                        c.working_shift.end,
+                        r.locations[-1].arrival_time,
+                        absolute_tolerance,
+                    )
+                    idle_times[c.id] += final_idle
         max_idle_time = max(idle_times.values())
         click.secho("*** IDLE TIMES ***", fg="blue")
         for c in idle_times.keys():
@@ -626,36 +816,65 @@ class Solution(BaseModel):
                 return 1
             return cost_component
         
-        tot = get_multiplier_cost(instance.metadata.cost_components.optional_patients) * non_visited_optional_patient +\
-            get_multiplier_cost(instance.metadata.cost_components.total_tardiness) *  (sum(tardiness) if len(tardiness) > 0 else 0) +\
-            get_multiplier_cost(instance.metadata.cost_components.highest_tardiness) *  (max(tardiness) if len(tardiness) > 0 else 0) +\
-            get_multiplier_cost(instance.metadata.cost_components.travel_time) * distance_traveled +\
-            get_multiplier_cost(instance.metadata.cost_components.total_extra_time) * extra_time +\
-            get_multiplier_cost(instance.metadata.cost_components.max_idle_time) * max_idle_time +\
-            get_multiplier_cost(instance.metadata.cost_components.total_waiting_time) * (sum(waiting_time) if len(waiting_time) > 0 else 0) +\
-            get_multiplier_cost(instance.metadata.cost_components.max_waiting_time) * ( max(waiting_time) if len(waiting_time) > 0 else 0) +\
-            get_multiplier_cost(instance.metadata.cost_components.workload_balance) * balance +\
-            get_multiplier_cost(instance.metadata.cost_components.working_time) * total_workload +\
-            get_multiplier_cost(instance.metadata.cost_components.incompabilities) * incompatible_caregiver +\
-            get_multiplier_cost(instance.metadata.cost_components.caregiver_preferences) * preferred_caregiver +\
-            get_multiplier_cost(instance.metadata.cost_components.qualification) * qualifications +\
-            get_multiplier_cost(instance.metadata.cost_components.missed_lunch_break) * missed_lunch_breaks
+        raw_components = {
+            "non_visited_optional_patients": non_visited_optional_patient,
+            "total_tardiness": sum(tardiness),
+            "max_tardiness": max(tardiness, default=0),
+            "traveled_distance": distance_traveled,
+            "total_extra_time": extra_time,
+            "max_idle_time": max_idle_time,
+            "total_waiting_time": sum(waiting_time),
+            "max_waiting_time": max(waiting_time, default=0),
+            "workload_balance": balance,
+            "total_working_time": total_workload,
+            "incompatible_caregiver": incompatible_caregiver,
+            "preferred_caregiver": preferred_caregiver,
+            "qualifications": qualifications,
+            "missed_lunch_breaks": missed_lunch_breaks,
+        }
+        weights = {
+            "non_visited_optional_patients": get_multiplier_cost(components.optional_patients),
+            "total_tardiness": get_multiplier_cost(components.total_tardiness),
+            "max_tardiness": get_multiplier_cost(components.highest_tardiness),
+            "traveled_distance": get_multiplier_cost(components.travel_time),
+            "total_extra_time": get_multiplier_cost(components.total_extra_time),
+            "max_idle_time": get_multiplier_cost(components.max_idle_time),
+            "total_waiting_time": get_multiplier_cost(components.total_waiting_time),
+            "max_waiting_time": get_multiplier_cost(components.max_waiting_time),
+            "workload_balance": get_multiplier_cost(components.workload_balance),
+            "total_working_time": get_multiplier_cost(components.working_time),
+            "incompatible_caregiver": get_multiplier_cost(components.incompabilities),
+            "preferred_caregiver": get_multiplier_cost(components.caregiver_preferences),
+            "qualifications": get_multiplier_cost(components.qualification),
+            "missed_lunch_breaks": get_multiplier_cost(components.missed_lunch_break),
+        }
+        weighted_components = {
+            name: weights[name] * value for name, value in raw_components.items()
+        }
+        tot = sum(weighted_components.values())
+        if structured:
+            return {
+                "components": raw_components,
+                "weights": weights,
+                "weighted_components": weighted_components,
+                "total": tot,
+            }
 
         cost_string_dict = {
-            'non_visited_optional_patients': f"{get_multiplier_cost(instance.metadata.cost_components.optional_patients) * non_visited_optional_patient}  ({get_multiplier_cost(instance.metadata.cost_components.optional_patients)} x {non_visited_optional_patient})",
-            'total_tardiness': f"{get_multiplier_cost(instance.metadata.cost_components.total_tardiness) *  (sum(tardiness) if len(tardiness) > 0 else 0)}  ({get_multiplier_cost(instance.metadata.cost_components.total_tardiness)} x { sum(tardiness) if len(tardiness) > 0 else 0})",
-            'max_tardiness': f"{get_multiplier_cost(instance.metadata.cost_components.highest_tardiness) *  (max(tardiness) if len(tardiness) > 0 else 0)}  ({get_multiplier_cost(instance.metadata.cost_components.highest_tardiness)} x { max(tardiness) if len(tardiness) > 0 else 0})",
-            'traveled_distance': f"{get_multiplier_cost(instance.metadata.cost_components.travel_time) * distance_traveled}  ({get_multiplier_cost(instance.metadata.cost_components.travel_time)} x {distance_traveled})",
-            'total_extra_time': f"{get_multiplier_cost(instance.metadata.cost_components.total_extra_time) * extra_time}  ({get_multiplier_cost(instance.metadata.cost_components.total_extra_time)} x {extra_time})",
-            'max_idle_time': f"{get_multiplier_cost(instance.metadata.cost_components.max_idle_time) * max_idle_time}  ({get_multiplier_cost(instance.metadata.cost_components.max_idle_time)} x {max_idle_time})",
-            'total_waiting_time': f"{get_multiplier_cost(instance.metadata.cost_components.total_waiting_time) * (sum(waiting_time) if len(waiting_time) > 0 else 0)}  ({get_multiplier_cost(instance.metadata.cost_components.total_waiting_time)} x {(sum(waiting_time) if len(waiting_time) > 0 else 0)})",
-            'max_waiting_time': f"{get_multiplier_cost(instance.metadata.cost_components.max_waiting_time) * ( max(waiting_time) if len(waiting_time) > 0 else 0)}  ({get_multiplier_cost(instance.metadata.cost_components.max_waiting_time)} x {(max(waiting_time) if len(waiting_time) > 0 else 0,)})",
-            'workload_balance': f"{get_multiplier_cost(instance.metadata.cost_components.workload_balance) * balance}  ({get_multiplier_cost(instance.metadata.cost_components.workload_balance)} x {balance})",
-            'total_working_time': f"{get_multiplier_cost(instance.metadata.cost_components.working_time) * total_workload}  ({get_multiplier_cost(instance.metadata.cost_components.working_time)} x {total_workload})",
-            'incompatible_caregiver': f"{get_multiplier_cost(instance.metadata.cost_components.incompabilities) * incompatible_caregiver}  ({get_multiplier_cost(instance.metadata.cost_components.incompabilities)} x {incompatible_caregiver})",  
-            'preferred_caregiver': f"{get_multiplier_cost(instance.metadata.cost_components.caregiver_preferences) * preferred_caregiver}  ({get_multiplier_cost(instance.metadata.cost_components.caregiver_preferences)} x {preferred_caregiver})",
-            'qualifications': f"{get_multiplier_cost(instance.metadata.cost_components.qualification) * qualifications}  ({get_multiplier_cost(instance.metadata.cost_components.qualification)} x {qualifications})",
-            'missed_lunch_breaks': f"{get_multiplier_cost(instance.metadata.cost_components.missed_lunch_break) * missed_lunch_breaks}  ({get_multiplier_cost(instance.metadata.cost_components.missed_lunch_break)} x {missed_lunch_breaks})", 
+            'non_visited_optional_patients': f"{get_multiplier_cost(components.optional_patients) * non_visited_optional_patient}  ({get_multiplier_cost(components.optional_patients)} x {non_visited_optional_patient})",
+            'total_tardiness': f"{get_multiplier_cost(components.total_tardiness) *  (sum(tardiness) if len(tardiness) > 0 else 0)}  ({get_multiplier_cost(components.total_tardiness)} x { sum(tardiness) if len(tardiness) > 0 else 0})",
+            'max_tardiness': f"{get_multiplier_cost(components.highest_tardiness) *  (max(tardiness) if len(tardiness) > 0 else 0)}  ({get_multiplier_cost(components.highest_tardiness)} x { max(tardiness) if len(tardiness) > 0 else 0})",
+            'traveled_distance': f"{get_multiplier_cost(components.travel_time) * distance_traveled}  ({get_multiplier_cost(components.travel_time)} x {distance_traveled})",
+            'total_extra_time': f"{get_multiplier_cost(components.total_extra_time) * extra_time}  ({get_multiplier_cost(components.total_extra_time)} x {extra_time})",
+            'max_idle_time': f"{get_multiplier_cost(components.max_idle_time) * max_idle_time}  ({get_multiplier_cost(components.max_idle_time)} x {max_idle_time})",
+            'total_waiting_time': f"{get_multiplier_cost(components.total_waiting_time) * (sum(waiting_time) if len(waiting_time) > 0 else 0)}  ({get_multiplier_cost(components.total_waiting_time)} x {(sum(waiting_time) if len(waiting_time) > 0 else 0)})",
+            'max_waiting_time': f"{get_multiplier_cost(components.max_waiting_time) * ( max(waiting_time) if len(waiting_time) > 0 else 0)}  ({get_multiplier_cost(components.max_waiting_time)} x {(max(waiting_time) if len(waiting_time) > 0 else 0,)})",
+            'workload_balance': f"{get_multiplier_cost(components.workload_balance) * balance}  ({get_multiplier_cost(components.workload_balance)} x {balance})",
+            'total_working_time': f"{get_multiplier_cost(components.working_time) * total_workload}  ({get_multiplier_cost(components.working_time)} x {total_workload})",
+            'incompatible_caregiver': f"{get_multiplier_cost(components.incompabilities) * incompatible_caregiver}  ({get_multiplier_cost(components.incompabilities)} x {incompatible_caregiver})",
+            'preferred_caregiver': f"{get_multiplier_cost(components.caregiver_preferences) * preferred_caregiver}  ({get_multiplier_cost(components.caregiver_preferences)} x {preferred_caregiver})",
+            'qualifications': f"{get_multiplier_cost(components.qualification) * qualifications}  ({get_multiplier_cost(components.qualification)} x {qualifications})",
+            'missed_lunch_breaks': f"{get_multiplier_cost(components.missed_lunch_break) * missed_lunch_breaks}  ({get_multiplier_cost(components.missed_lunch_break)} x {missed_lunch_breaks})",
             'Total': f"{tot} (-)"
         }
 
@@ -673,37 +892,41 @@ class Solution(BaseModel):
         
         def checker(name, component_solution, component_validator, weight):
             if component_solution is not None:
-                if component_solution == component_validator or component_solution == (get_multiplier_cost(weight)*component_validator):
+                if _close(component_solution, component_validator, absolute_tolerance) or _close(component_solution, get_multiplier_cost(weight)*component_validator, absolute_tolerance):
                     click.secho(f"Cost related to {name} is consistent [ {component_solution } vs. {get_multiplier_cost(weight)*component_validator} ({get_multiplier_cost(weight)} x {component_validator}) ]", fg="blue")
                 else:
-                    click.secho(f"Cost related to {name} is not consistent [ {component_solution } vs. {get_multiplier_cost(weight)*component_validator} ({get_multiplier_cost(weight)} x {component_validator}) ]", fg="red")
+                    raise AssertionError(
+                        f"Cost related to {name} is not consistent: "
+                        f"{component_solution} vs. "
+                        f"{get_multiplier_cost(weight) * component_validator}"
+                    )
         # get_multiplier_cost(instance.metadata.cost_components.optional_patients) * non_visited_optional_patient +\
-        checker("non_visited_optional_patients", self.cost_components.optional_patients, non_visited_optional_patient, instance.metadata.cost_components.optional_patients)
+        checker("non_visited_optional_patients", self.cost_components.optional_patients, non_visited_optional_patient, components.optional_patients)
         # get_multiplier_cost(instance.metadata.cost_components.total_tardiness) *  (sum(tardiness) if len(tardiness) > 0 else 0) +\
-        checker("total_tardiness", self.cost_components.total_tardiness, (sum(tardiness) if len(tardiness) > 0 else 0), instance.metadata.cost_components.total_tardiness)
+        checker("total_tardiness", self.cost_components.total_tardiness, (sum(tardiness) if len(tardiness) > 0 else 0), components.total_tardiness)
         # get_multiplier_cost(instance.metadata.cost_components.highest_tardiness) *  (max(tardiness) if len(tardiness) > 0 else 0) +\
-        checker("max_tardiness", self.cost_components.highest_tardiness,  (max(tardiness) if len(tardiness) > 0 else 0), instance.metadata.cost_components.highest_tardiness)
+        checker("max_tardiness", self.cost_components.highest_tardiness,  (max(tardiness) if len(tardiness) > 0 else 0), components.highest_tardiness)
         # get_multiplier_cost(instance.metadata.cost_components.travel_time) * distance_traveled +\
-        checker("traveled_distance",self.cost_components.travel_time, distance_traveled, instance.metadata.cost_components.travel_time)
+        checker("traveled_distance",self.cost_components.travel_time, distance_traveled, components.travel_time)
         # get_multiplier_cost(instance.metadata.cost_components.total_extra_time) * extra_time +\
-        checker("total_extra_time", self.cost_components.total_extra_time, extra_time, instance.metadata.cost_components.total_extra_time)
+        checker("total_extra_time", self.cost_components.total_extra_time, extra_time, components.total_extra_time)
         # get_multiplier_cost(instance.metadata.cost_components.max_idle_time) * max_idle_time +\
-        checker("max_idle_time",self.cost_components.max_idle_time, max_idle_time, instance.metadata.cost_components.max_idle_time)
+        checker("max_idle_time",self.cost_components.max_idle_time, max_idle_time, components.max_idle_time)
         # get_multiplier_cost(instance.metadata.cost_components.total_waiting_time) * (sum(waiting_time) if len(waiting_time) > 0 else 0) +\
-        checker("total_waiting_time", self.cost_components.total_waiting_time,  (sum(waiting_time) if len(waiting_time) > 0 else 0), instance.metadata.cost_components.total_waiting_time )
+        checker("total_waiting_time", self.cost_components.total_waiting_time,  (sum(waiting_time) if len(waiting_time) > 0 else 0), components.total_waiting_time )
         # get_multiplier_cost(instance.metadata.cost_components.max_waiting_time) * ( max(waiting_time) if len(waiting_time) > 0 else 0) +
-        checker("max_waiting_time", self.cost_components.max_waiting_time, ( max(waiting_time) if len(waiting_time) > 0 else 0), instance.metadata.cost_components.max_waiting_time)
+        checker("max_waiting_time", self.cost_components.max_waiting_time, ( max(waiting_time) if len(waiting_time) > 0 else 0), components.max_waiting_time)
         # get_multiplier_cost(instance.metadata.cost_components.workload_balance) * balance +\
-        checker("workload_balance", self.cost_components.workload_balance, balance, instance.metadata.cost_components.workload_balance)
+        checker("workload_balance", self.cost_components.workload_balance, balance, components.workload_balance)
         # get_multiplier_cost(instance.metadata.cost_components.working_time) * total_workload +\
-        checker("total_workload", self.cost_components.working_time, total_workload, instance.metadata.cost_components.working_time)
+        checker("total_workload", self.cost_components.working_time, total_workload, components.working_time)
         # get_multiplier_cost(instance.metadata.cost_components.incompabilities) * incompatible_caregiver +\
-        checker("incompatible_caregiver", self.cost_components.incompabilities, incompatible_caregiver,instance.metadata.cost_components.incompabilities)
+        checker("incompatible_caregiver", self.cost_components.incompabilities, incompatible_caregiver,components.incompabilities)
         # get_multiplier_cost(instance.metadata.cost_components.caregiver_preferences) * preferred_caregiver +\
-        checker("preferred_caregiver", self.cost_components.caregiver_preferences, preferred_caregiver, instance.metadata.cost_components.caregiver_preferences)
+        checker("preferred_caregiver", self.cost_components.caregiver_preferences, preferred_caregiver, components.caregiver_preferences)
         # get_multiplier_cost(instance.metadata.cost_components.qualification) * qualifications +\
-        checker("qualifications", self.cost_components.qualification, qualifications, instance.metadata.cost_components.qualification)
+        checker("qualifications", self.cost_components.qualification, qualifications, components.qualification)
         # get_multiplier_cost(instance.metadata.cost_components.missed_lunch_break) * missed_lunch_breaks
-        checker("missed_lunch_breaks", self.cost_components.missed_lunch_break, missed_lunch_breaks, instance.metadata.cost_components.missed_lunch_break)
+        checker("missed_lunch_breaks", self.cost_components.missed_lunch_break, missed_lunch_breaks, components.missed_lunch_break)
 
         return cost_string_dict

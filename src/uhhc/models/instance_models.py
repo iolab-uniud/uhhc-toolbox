@@ -17,8 +17,8 @@ class TerminalPoint(BaseModel):
         location (tuple[float, float]): The geographical location of the terminal point represented as a tuple of latitude and longitude.
     """
     id: Annotated[str, Field(min_length=1, frozen=True)]
-    distance_matrix_index: Optional[Annotated[int, Field(ge=0)]] = None
-    public_distance_matrix_index: Optional[Annotated[int, Field(ge=0)]] = None
+    distance_matrix_index: Annotated[Optional[int], Field(ge=0)] = None
+    public_distance_matrix_index: Annotated[Optional[int], Field(ge=0)] = None
     location: Optional[tuple[float, float]] = None
 
     def __hash__(self) -> int:
@@ -104,7 +104,7 @@ class Synchronization(BaseModel):
     Represents synchronization settings.
 
     Attributes:
-        type (Literal['independent', 'simultaneous', 'sequential']): The type of synchronization.
+        type (Literal['independent', 'simultaneous', 'sequential', 'no_overlap']): The type of synchronization.
         distance (Optional[SynchronizationDistance]): The min/max syncrhonization distance for 'sequential' synchronization type.
     """
     class SynchronizationDistance(BaseModel):
@@ -133,14 +133,17 @@ class Synchronization(BaseModel):
             if values['min'] > values['max']:
                 raise ValueError(f"Synchronization distance min time ({values['min']}) must be less than or equal to max time ({values['max']}).")
             return values    
-    type: Literal['independent', 'simultaneous', 'sequential']
+    type: Literal['independent', 'simultaneous', 'sequential', 'no_overlap']
     distance: Optional[SynchronizationDistance] = None
 
 
     @model_validator(mode='after')
     def _check_validity(self) -> Self:
-        if self.type == 'sequential' and self.distance is None:
-            raise ValueError(f"Syncrhonization distance [min, max] should be provided for 'sequential' synchronization type")
+        if self.type in {'sequential', 'no_overlap'} and self.distance is None:
+            raise ValueError(
+                "Synchronization distance [min, max] should be provided for "
+                f"'{self.type}' synchronization type"
+            )
         return self
 
 class Service(BaseModel):
@@ -180,8 +183,8 @@ class RequiredService(BaseModel):
         _actual_duration (int): The actual duration of the service in minutes. Must be greater than 0. This attribute is excluded from serialization and not included in the representation, it is used to be set with the default or overwritten by duration.
     """
     service : Annotated[str, Field(min_length=1)]
-    duration : Optional[Annotated[int, Field(gt=0)]] = None
-    _actual_duration : Optional[Annotated[int, Field(gt=0, exclude=True, repr=False)]] = None
+    duration : Annotated[Optional[int], Field(gt=0)] = None
+    _actual_duration : Annotated[Optional[int], Field(gt=0, exclude=True, repr=False)] = None
 
 class Patient(BaseModel):
     """
@@ -200,9 +203,9 @@ class Patient(BaseModel):
     id : Annotated[str, Field(min_length=1, frozen=False)]
     required_services : Annotated[Sequence[RequiredService], 
                                  Field(min_length=1, alias=AliasChoices('required_caregivers', 'required_services'))]
-    distance_matrix_index : Optional[Annotated[int, Field(ge=0)]] = None
-    public_distance_matrix_index : Optional[Annotated[int, Field(ge=0)]] = None
-    time_windows : Optional[Annotated[Sequence[TimeWindow], Field(alias=AliasChoices('time_window', 'time_windows'))]] 
+    distance_matrix_index : Annotated[Optional[int], Field(ge=0)] = None
+    public_distance_matrix_index : Annotated[Optional[int], Field(ge=0)] = None
+    time_windows : Annotated[Optional[Sequence[TimeWindow]], Field(alias=AliasChoices('time_window', 'time_windows'))]
     preferred_start_time : Optional[int] = None
     location : Optional[tuple[float, float]] = None
     synchronization : Optional[Synchronization] = None
@@ -210,7 +213,7 @@ class Patient(BaseModel):
     preferred_caregivers : Optional[set[str]] = None
     optional : Optional[bool] = None
     aspects : Optional[Sequence[Literal['female','male','smoker','dog','cat']]] = None
-    _compatible_caregivers : Optional[Annotated[list[set[str]], Field(min_length=1, exclude=True, repr=False)]] = None
+    _compatible_caregivers : Annotated[Optional[list[set[str]]], Field(min_length=1, exclude=True, repr=False)] = None
     # FIXME: this should account for the incompatibles
 
     @model_validator(mode="before")
@@ -324,8 +327,8 @@ class MetaData(BaseModel):
     cost_components : Optional[CostComponents] = None
     # FIXME: round area bounds outside the function tuple(np.around(area, decimals=4))
     area : Optional[tuple[float, float, float, float]] = None
-    name : Optional[Annotated[str, Field(min_length=1, frozen=False)]] = None
-    origin : Literal['generated', 'bazirha', 'bazirha-caie', 'oldies', 'kummer','extended', 'Italian', 'urli', 'mankowska', 'raidl'] = 'generated'
+    name : Annotated[Optional[str], Field(min_length=1, frozen=False)] = None
+    origin : Literal['generated', 'bazirha', 'bazirha-caie', 'oldies', 'kummer','extended', 'Italian', 'urli', 'mankowska', 'raidl', 'haddadene'] = 'generated'
     # FIXME: (in the generator) compute times outside the function [[int(d.total_seconds() // 60) for d in r] for r in distances]
     horizon: Annotated[Optional[int], Field(gt=0)] = None
     generator_info : Optional[GeneratorInformation] = None
@@ -334,15 +337,11 @@ class MetaData(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _check_compliances(cls, values : Any) -> Any:             
-        if "time_window_service_level" in values.keys() and values['origin'] not in ["raidl"]:
+        origin = values.get("origin", "generated")
+        if values.get("time_window_service_level") is not None and origin != "raidl":
             raise ValueError("time_window_service_level is linked with 'raidl' instances")
-        else:
-            if values['origin'] == 'raidl':
-                if "time_window_service_level" in values.keys():
-                    if not values["time_window_service_level"]:
-                        raise ValueError("time_window_service_level is linked with 'raidl' instances")
-                else:
-                    raise ValueError("time_window_service_level is linked with 'raidl' instances")
+        if origin == "raidl" and not values.get("time_window_service_level"):
+            raise ValueError("time_window_service_level is linked with 'raidl' instances")
         return values
   
 
@@ -403,6 +402,7 @@ class Instance(BaseModel):
     metadata : MetaData
     distances : Sequence[Sequence[Union[int, float]]]
     public_distances : Optional[Sequence[Sequence[Union[int, float]]]] = None
+    preferences_matrix : Optional[Sequence[Sequence[Union[int, float]]]] = None
     terminal_points : Annotated[List[TerminalPoint], Field(alias=AliasChoices('departing_points','central_offices','terminal_points'))]
     # arrival_points : Optional[set[TerminalPoint]] = set() # FIXME: it should be for all
     caregivers : Sequence[Caregiver]
@@ -411,11 +411,11 @@ class Instance(BaseModel):
     services_order : Optional[Sequence[str]] = None
     # time_window_met: Literal['at_service_start', 'at_service_end'] = 'at_service_start'
     lunch_breaks : Optional[LunchBreakSpec] = None
-    _terminal_points : Optional[Annotated[dict[str, TerminalPoint], Field(exclude=True, repr=False)]] = None
-    # _arrival_points : Optional[Annotated[dict[str, TerminalPoint], Field(exclude=True, repr=False)]] = None
-    _caregivers : Optional[Annotated[dict[str, Caregiver], Field(exclude=True, repr=False)]] = None
-    _patients : Optional[Annotated[dict[str, Patient], Field(exclude=True, repr=False)]] = None
-    _services : Optional[Annotated[dict[str, Service], Field(exclude=True, repr=False)]] = None
+    _terminal_points : Annotated[Optional[dict[str, TerminalPoint]], Field(exclude=True, repr=False)] = None
+    # _arrival_points : Annotated[Optional[dict[str, TerminalPoint]], Field(exclude=True, repr=False)] = None
+    _caregivers : Annotated[Optional[dict[str, Caregiver]], Field(exclude=True, repr=False)] = None
+    _patients : Annotated[Optional[dict[str, Patient]], Field(exclude=True, repr=False)] = None
+    _services : Annotated[Optional[dict[str, Service]], Field(exclude=True, repr=False)] = None
     
     @model_validator(mode="before")
     @classmethod
@@ -470,14 +470,43 @@ class Instance(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def order_entities(cls, values : Any) -> Any:
-        patients = values["patients"]
-        ordered_patients = sorted(patients, key=lambda x: x.get("distance_matrix_index"))
-        values["patients"] = ordered_patients
+        metadata = values.get("metadata")
+        origin = (
+            metadata.get("origin")
+            if isinstance(metadata, dict)
+            else getattr(metadata, "origin", None)
+        )
+        if origin == "haddadene":
+            return values
 
-        terminals = values["terminal_points"]
-        ordered_terminal = sorted(terminals, key=lambda x: x.get("distance_matrix_index"))
+        patients = values["patients"]
+        if all(patient.get("distance_matrix_index") is not None for patient in patients):
+            values["patients"] = sorted(
+                patients, key=lambda patient: patient["distance_matrix_index"]
+            )
+
+        terminal_key = next(
+            (
+                key
+                for key in ("terminal_points", "departing_points", "central_offices")
+                if key in values
+            ),
+            None,
+        )
+        if terminal_key is None:
+            raise ValueError("An instance must define terminal points")
+        terminals = values[terminal_key]
+        ordered_terminal = terminals
+        if all(terminal.get("distance_matrix_index") is not None for terminal in terminals):
+            ordered_terminal = sorted(
+                terminals, key=lambda terminal: terminal["distance_matrix_index"]
+            )
         seen = set()
-        values["terminal_points"] = [tp for tp in ordered_terminal if (tp["id"] not in seen and not seen.add(tp["id"]))]
+        values[terminal_key] = [
+            terminal
+            for terminal in ordered_terminal
+            if terminal["id"] not in seen and not seen.add(terminal["id"])
+        ]
         # for i, route in enumerate(values["routes"]):
         #     if "patient" not in route.keys():
         #         continue
@@ -586,11 +615,11 @@ class Instance(BaseModel):
        
         return self
 
-    @property
     @computed_field
+    @property
     def signature(self) -> str:
         res = b''
-        for f in self.model_fields:
+        for f in type(self).model_fields:
             res += bytes(f"{getattr(self, f)}", 'utf-8')
         return hashlib.sha256(res).hexdigest()
     
@@ -611,6 +640,7 @@ class Instance(BaseModel):
             'simultaneous': sum(p.synchronization is not None and p.synchronization.type == 'simultaneous' for p in self.patients), 
             'sequential': sum(p.synchronization is not None and p.synchronization.type == 'sequential' for p in self.patients),
             'independent': sum(p.synchronization is not None and p.synchronization.type == 'independent' for p in self.patients),
+            'no_overlap': sum(p.synchronization is not None and p.synchronization.type == 'no_overlap' for p in self.patients),
             'optional': sum(p.optional is not None and p.optional for p in self.patients), # number of optional patients
             'with_preferred_caregivers': sum(p.preferred_caregivers is not None for p in self.patients), # number of pateints with preferred caregivers
             'with_incompatible_caregivers': sum(p.incompatible_caregivers is not None for p in self.patients), # number of pateints with incompatible caregivers

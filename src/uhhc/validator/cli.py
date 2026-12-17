@@ -1,6 +1,7 @@
 
 from pydantic import ValidationError
 from .. models import Instance, Solution
+from ..adapters import normalize_instance
 from .. models.instance_models import CostComponents, Synchronization, Instance, Caregiver, Patient, Service, RequiredService, TerminalPoint, MetaData
 
 import re
@@ -30,25 +31,24 @@ def instance(filename):
         c = Instance.model_validate_json(filename.read())    
         click.secho(f"Validation OK, instance signature: {c.signature}", fg='green')
     except ValidationError as e:
-        click.secho(f"{e}", fg='red')
+        raise click.ClickException(str(e)) from e
 
 
 @validator.command()
 @click.argument('instance-filename', type=click.File())
 @click.argument('solution-filename', type=click.File())
-def solution(instance_filename, solution_filename):
+@click.option('--json-output', is_flag=True, help="Emit a machine-readable result.")
+def solution(instance_filename, solution_filename, json_output):
     try:
         i = Instance.model_validate_json(instance_filename.read())
-        s = Solution.model_validate_json(solution_filename.read())    
-        click.secho(f"Solution uploaded. About to check validity", fg='green')
-        try:
-            s.check_validity(i)
-        except Exception as e:
-            click.secho(f"{e}", fg="red")
-            click.secho(f"Not continuing validation. Exiting validator...", fg="red")
-            sys.exit(1)
-            # raise ValidationError(e)
-        click.secho(f"Validity checked. About to compute costs.", fg='green')
+        s = Solution.model_validate_json(solution_filename.read())
+        if json_output:
+            click.echo(json.dumps(s.evaluate(i), sort_keys=True))
+            return
+
+        click.secho("Solution uploaded. About to check validity", fg="green")
+        s.check_validity(i)
+        click.secho("Validity checked. About to compute costs.", fg="green")
         s.compute_costs(i)
         # click.secho("Costs are: ", fg="green")
         # max_key_length = max(len(key) for key in data)
@@ -59,8 +59,8 @@ def solution(instance_filename, solution_filename):
         #     formatted_line = f"{key.ljust(max_key_length + 5, '.')} {num.rjust(max_value_number_length)} ..... {rest}"
         #     print(formatted_line)
         #print(json.dumps(costs,sort_keys=True, indent=2))
-    except ValidationError as e:
-        click.secho(f"{e}", fg='red')
+    except (ValidationError, AssertionError, KeyError, TypeError, ValueError) as e:
+        raise click.ClickException(str(e)) from e
 
 @cli.group()
 def utils():
@@ -660,51 +660,9 @@ def convert_instance_raidl(instance_filename, output, tau):
 @click.option('--output', '-o', type=click.File('w'), default='-', help="Output file")
 def convert_instance(instance_filename, origin, output):
     try:
-        i = Instance.model_validate_json(instance_filename.read())
-        click.secho(f"Instance correctly converted OK", fg='green')
-        
-        if i.metadata.origin == 'oldies':
-            warnings.warn(
-                "'origin' not present in instance -- this is probably due to the fact you are converting an old instance so we are using the CLI field 'origin'",
-                DeprecationWarning
-            )  
-            i.metadata.origin = origin
-        
-        if i.metadata.name == 'not-given' or i.metadata.origin == 'extended':
-            warnings.warn(
-                "'name' not present in instance -- this is probably due to the fact you are converting an old instansce so we are using its old name",
-                DeprecationWarning
-            ) 
-            i.metadata.name = str(instance_filename.name).split(".json")[0].split("/")[-1]
-        
-        if not i.metadata.cost_components:
-            warnings.warn(
-                "'cost_components' not present in instance -- this is probably due to the fact you are converting an old instance so we are inferring the cost components using the CLU field 'origin'",
-                DeprecationWarning
-            ) 
-            cost_components : CostComponents | None = None
-            if origin in ["kummer", "mankowska","Italian"]: #FIXME: check what Italian is
-                cost_components = CostComponents(
-                    total_tardiness=1,
-                    highest_tardiness=1,
-                    travel_time=1
-                )
-            elif origin in ["extended"]:
-                cost_components = CostComponents(
-                    total_tardiness=1,
-                    highest_tardiness=1,
-                    travel_time=1,
-
-                    total_waiting_time=1,
-                    total_extra_time=1,
-                    max_idle_time=1
-                )
-            else:
-                # you should never end up here anyway
-                raise ValueError("The 'origin' inferred from the CLI field does not have associated costs")
-            assert cost_components is not None, "The field 'cost_component' should be not None"
-            i.metadata.cost_components = cost_components
-        
+        data = json.loads(instance_filename.read())
+        i = normalize_instance(data, origin=origin, name=instance_filename.name)
+        click.secho("Instance correctly converted OK", fg="green")
         output.write(i.model_dump_json(exclude_unset=True, indent=2))
     except ValidationError as e:
         click.secho(f"{e}", fg='red')
